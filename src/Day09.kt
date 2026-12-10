@@ -3,158 +3,161 @@ import gridUtils.*
 fun main() {
     fun parseBoard(input: String): Grid2D<MazeCell> {
         val lines = input.lines()
-
-        val map = mutableMapOf<Position2D, MazeCell>()
         val size = Size2D(lines.size, lines.first().length)
-
-        lines.forEachIndexed { row, line ->
-            line.forEachIndexed { col, char ->
-                map[Position2D(row, col)] = MazeCell.map[char] ?: throw IllegalStateException("Unknown char $char")
+        val map = lines.flatMapIndexed { row, line ->
+            line.mapIndexed { col, char ->
+                Position2D(row, col) to (MazeCell.map[char] ?: error("Unknown char $char"))
             }
+        }.toMap()
+
+        return Grid2D(size, map)
+    }
+
+    fun Map<Position2D, MazeCell>.emptyNeighborsOf(position: Position2D): List<Position2D> =
+        Direction2D.Orthogonal
+            .map { position + it }
+            .filter { get(it) == MazeCell.Empty }
+
+    fun Map<Position2D, MazeCell>.possibleMovesAt(position: Position2D): Set<MazeCell> {
+        val connectionTypes = Direction2D.Orthogonal.associateWith { dir ->
+            (get(position + dir) ?: MazeCell.Wall).connectionTypesToNeighbors[dir.flip()]!!
         }
 
-        return Grid2D(size, map.toMap())
-    }
-
-    fun Grid2D<MazeCell>.getPossibleMoves(): Map<Position2D, Set<MazeCell>> {
-        return size
-            .filter { position -> get(position) == MazeCell.Empty }
-            .associateWith { position ->
-                val neighboors = Direction2D.Orthogonal
-                    .associateWith { direction -> get(position + direction) ?: MazeCell.Wall }
-                val connectionTypes = neighboors
-                    .entries
-                    .associate { (direction, cell) -> direction to cell.connectionTypesToNeighbors[direction.flip()]!! }
-
-                val required = connectionTypes
-                    .filter { it.value == MazeCell.ConnectionType.MustConnect }
-                    .keys
-                    .fold(MazeCell.traces) { set, direction ->
-                        set.intersect(MazeCell.possibleCellsConnectionInDirection[direction.flip()]!!)
-                    }
-
-                val blocked = connectionTypes
-                    .filter { it.value == MazeCell.ConnectionType.CannotConnect }
-                    .keys
-                    .fold(emptySet<MazeCell>()) { set, direction ->
-                        set.union(MazeCell.possibleCellsConnectionInDirection[direction.flip()]!!)
-                    }
-
-                required - blocked
+        val required = connectionTypes
+            .filterValues { it == MazeCell.ConnectionType.MustConnect }
+            .keys
+            .fold(MazeCell.traces) { acc, dir ->
+                acc.intersect(MazeCell.possibleCellsConnectionInDirection[dir.flip()]!!)
             }
-    }
 
-    fun Grid2D<MazeCell>.applyAllForcedMoves(): Grid2D<MazeCell> {
-        var current = this
-        do {
-            val moves = current.getPossibleMoves()
-            val safeMoves = moves
-                .filter { it.value.size == 1 }
-                .mapValues { (_, value) -> value.single() }
-
-            val updatedMap = current.map + safeMoves
-
-            current = current.copy(map = updatedMap)
-        } while(safeMoves.isNotEmpty())
-
-        return current
-    }
-
-    fun Grid2D<MazeCell>.printCost(): Long {
-        return size
-            .map { position ->
-                val basePrintCost = map[position]?.printCost ?: 0
-                val positionFactor = 1L + (position.row) + (position.col * 1000)
-
-                basePrintCost * positionFactor
+        val blocked = connectionTypes
+            .filterValues { it == MazeCell.ConnectionType.CannotConnect }
+            .keys
+            .fold(emptySet<MazeCell>()) { acc, dir ->
+                acc.union(MazeCell.possibleCellsConnectionInDirection[dir.flip()]!!)
             }
-            .sum()
+
+        return required - blocked
+    }
+
+    data class PropagationResult(
+        val grid: Grid2D<MazeCell>,
+        val moves: Map<Position2D, Set<MazeCell>>,
+        val newlyPlaced: List<Position2D>
+    )
+
+    fun Grid2D<MazeCell>.applyAllForcedMoves(
+        initialMoves: Map<Position2D, Set<MazeCell>> = emptyMap(),
+        changedPosition: Position2D? = null
+    ): PropagationResult? {
+        val mutableMap = map.toMutableMap()
+        val mutableMoves = initialMoves.toMutableMap().apply { changedPosition?.let(::remove) }
+        val newlyPlaced = mutableListOf<Position2D>().apply { changedPosition?.let(::add) }
+
+        val initialQueue = if (changedPosition == null) {
+            size.filter { mutableMap[it] == MazeCell.Empty }
+        } else {
+            mutableMap.emptyNeighborsOf(changedPosition)
+        }
+
+        val queue = ArrayDeque(initialQueue)
+        val inQueue = initialQueue.toMutableSet()
+
+        fun enqueueEmptyNeighbors(pos: Position2D) {
+            mutableMap.emptyNeighborsOf(pos)
+                .filter(inQueue::add)
+                .forEach(queue::addLast)
+        }
+
+        tailrec fun propagate(): Boolean {
+            val pos = queue.removeFirstOrNull() ?: return true
+            inQueue.remove(pos)
+
+            if (mutableMap[pos] != MazeCell.Empty) return propagate()
+
+            val candidates = mutableMap.possibleMovesAt(pos)
+            when (candidates.size) {
+                0 -> return false
+                1 -> {
+                    mutableMap[pos] = candidates.single()
+                    newlyPlaced.add(pos)
+                    mutableMoves.remove(pos)
+                    enqueueEmptyNeighbors(pos)
+                }
+                else -> mutableMoves[pos] = candidates
+            }
+            return propagate()
+        }
+
+        return if (propagate()) {
+            PropagationResult(copy(map = mutableMap), mutableMoves, newlyPlaced)
+        } else {
+            null
+        }
+    }
+
+    fun Grid2D<MazeCell>.printCost(): Long = size.sumOf { position ->
+        val basePrintCost = map[position]?.printCost ?: 0
+        val positionFactor = 1L + position.row + (position.col * 1000)
+        basePrintCost * positionFactor
     }
 
     fun part1(input: String): Long {
         return parseBoard(input)
             .applyAllForcedMoves()
-            .printCost()
+            ?.grid
+            ?.printCost()
+            ?: error("Couldn't solve")
     }
 
-    fun Grid2D<MazeCell>.isValid(): Boolean {
-        val connectionsValid = map
-            .filter { (_, cell) -> cell in MazeCell.traces }
-            .all { (position, cell) ->
-                Direction2D.Orthogonal
-                    .filter { direction -> cell.connectionTypesToNeighbors[direction]!! == MazeCell.ConnectionType.MustConnect }
-                    .all { direction -> (map[position + direction] ?: MazeCell.Wall).connectionTypesToNeighbors[direction.flip()] != MazeCell.ConnectionType.CannotConnect }
-            }
-
-        if (!connectionsValid) return false
-
-        val totalNonWallCells = map.values.count { it != MazeCell.Wall }
+    fun Grid2D<MazeCell>.hasNoPrematureLoop(
+        newlyPlaced: List<Position2D>,
+        totalNonWallCells: Int
+    ): Boolean {
         val visited = mutableSetOf<Position2D>()
 
-        for ((startPos, startCell) in map) {
-            if (startCell !in MazeCell.traces || startPos in visited) continue
+        tailrec fun isComponentValid(
+            queue: ArrayDeque<Position2D>,
+            size: Int = 0,
+            touchesEmpty: Boolean = false
+        ): Boolean {
+            val pos = queue.removeFirstOrNull()
+                ?: return touchesEmpty || size == totalNonWallCells
 
-            var componentSize = 0
-            var touchesEmpty = false
-            val queue = ArrayDeque<Position2D>()
-            queue.add(startPos)
-            visited.add(startPos)
+            val cell = map[pos]!!
+            val nextPositions = cell.connectsTo.map { pos + it }
+            val hitsEmpty = nextPositions.any { map[it] == MazeCell.Empty }
 
-            while (queue.isNotEmpty()) {
-                val pos = queue.removeFirst()
-                componentSize++
-                val cell = map[pos]!!
+            nextPositions
+                .filter { map[it] != MazeCell.Empty && visited.add(it) }
+                .forEach(queue::addLast)
 
-                for (dir in Direction2D.Orthogonal) {
-                    if (cell.connectionTypesToNeighbors[dir] != MazeCell.ConnectionType.MustConnect) continue
-                    val nextPos = pos + dir
-                    val nextCell = map[nextPos] ?: MazeCell.Wall
-
-                    if (nextCell == MazeCell.Empty) {
-                        touchesEmpty = true
-                    } else if (visited.add(nextPos)) {
-                        queue.add(nextPos)
-                    }
-                }
-            }
-
-            // Closed loop that doesn't cover the whole board -> invalid
-            if (!touchesEmpty && componentSize < totalNonWallCells) {
-                return false
-            }
+            return isComponentValid(queue, size + 1, touchesEmpty || hitsEmpty)
         }
 
-        return true
+        return newlyPlaced.all { startPos ->
+            !visited.add(startPos) || isComponentValid(ArrayDeque(listOf(startPos)))
+        }
     }
 
-    fun Grid2D<MazeCell>.backtrackFill(): Grid2D<MazeCell>? {
-        val grid = this.applyAllForcedMoves()
+    fun Grid2D<MazeCell>.backtrackFill(
+        totalNonWallCells: Int = map.values.count { it != MazeCell.Wall },
+        initialMoves: Map<Position2D, Set<MazeCell>> = emptyMap(),
+        changedPosition: Position2D? = null
+    ): Grid2D<MazeCell>? {
+        val (grid, moves, newlyPlaced) = applyAllForcedMoves(initialMoves, changedPosition) ?: return null
 
-        if(!grid.isValid()) return null //check connections not met, loops, cut off segments
-
-        if(grid.map.values.none { it is MazeCell.Empty })
-            return grid
-
-        val moves = grid.getPossibleMoves()
-        if(moves.isEmpty()) {
-            return null
-        }
-
-        assert(moves.values.none { it.size == 1 })
+        if (!grid.hasNoPrematureLoop(newlyPlaced, totalNonWallCells)) return null
+        if (moves.isEmpty()) return grid
 
         val (position, guesses) = moves.entries.minBy { it.value.size }
-
         return guesses.firstNotNullOfOrNull { cellValue ->
-            grid.set(position, cellValue).backtrackFill()
+            grid.set(position, cellValue).backtrackFill(totalNonWallCells, moves, position)
         }
     }
 
-    fun part2(input: String): Long {
-        return parseBoard(input)
-            .backtrackFill()
-            ?.printCost()
-            ?: throw RuntimeException("Couldn't solve")
-    }
+    fun part2(input: String): Long =
+        parseBoard(input).backtrackFill()?.printCost() ?: error("Couldn't solve")
 
     val input = readInput("Day09").asAscii8Maze()
 
@@ -232,111 +235,63 @@ private fun String.asAscii8Maze(): String {
 private sealed interface MazeCell {
     val char: Char
     val printCost: Long? get() = null
+    val connectsTo: Set<Direction2D.Orthogonal> get() = emptySet()
     val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType>
 
-    data object TopLeftCorner: MazeCell {
-        override val char: Char
-            get() = '┌'
-        override val printCost: Long
-            get() = 5
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            mapOf(
-                Direction2D.Right to ConnectionType.MustConnect,
-                Direction2D.Down to ConnectionType.MustConnect,
-                Direction2D.Up to ConnectionType.CannotConnect,
-                Direction2D.Left to ConnectionType.CannotConnect,
-            )
+    sealed interface Trace: MazeCell {
+        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType>
+            get() = Direction2D.Orthogonal.associateWith { dir ->
+                if (dir in connectsTo) ConnectionType.MustConnect else ConnectionType.CannotConnect
+            }
+    }
+
+    data object TopLeftCorner : Trace {
+        override val char = '┌'
+        override val printCost = 5L
+        override val connectsTo = setOf(Direction2D.Right, Direction2D.Down)
+    }
+
+    data object TopRightCorner : Trace {
+        override val char = '┐'
+        override val printCost = 7L
+        override val connectsTo = setOf(Direction2D.Left, Direction2D.Down)
+    }
+
+    data object BotLeftCorner : Trace {
+        override val char = '└'
+        override val printCost = 11L
+        override val connectsTo = setOf(Direction2D.Up, Direction2D.Right)
+    }
+
+    data object BotRightCorner : Trace {
+        override val char = '┘'
+        override val printCost = 13L
+        override val connectsTo = setOf(Direction2D.Up, Direction2D.Left)
+    }
+
+    data object Horizontal : Trace {
+        override val char = '─'
+        override val printCost = 3L
+        override val connectsTo = setOf(Direction2D.Left, Direction2D.Right)
+    }
+
+    data object Vertical : Trace {
+        override val char = '│'
+        override val printCost = 2L
+        override val connectsTo = setOf(Direction2D.Up, Direction2D.Down)
+    }
+
+    data object Empty : MazeCell {
+        override val char = '.'
+        override val connectionTypesToNeighbors by lazy {
+            Direction2D.Orthogonal.associateWith { ConnectionType.Unconstrained }
         }
     }
 
-    data object TopRightCorner: MazeCell {
-        override val char: Char
-            get() = '┐'
-        override val printCost: Long
-            get() = 7
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            mapOf(
-                Direction2D.Left to ConnectionType.MustConnect,
-                Direction2D.Down to ConnectionType.MustConnect,
-                Direction2D.Up to ConnectionType.CannotConnect,
-                Direction2D.Right to ConnectionType.CannotConnect,
-            )
-        }
-    }
-
-    data object BotLeftCorner: MazeCell {
-        override val char: Char
-            get() = '└'
-        override val printCost: Long
-            get() = 11
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            mapOf(
-                Direction2D.Up to ConnectionType.MustConnect,
-                Direction2D.Right to ConnectionType.MustConnect,
-                Direction2D.Left to ConnectionType.CannotConnect,
-                Direction2D.Down to ConnectionType.CannotConnect,
-            )
-        }
-    }
-
-    data object BotRightCorner: MazeCell {
-        override val char: Char
-            get() = '┘'
-        override val printCost: Long
-            get() = 13
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            mapOf(
-                Direction2D.Up to ConnectionType.MustConnect,
-                Direction2D.Left to ConnectionType.MustConnect,
-                Direction2D.Right to ConnectionType.CannotConnect,
-                Direction2D.Down to ConnectionType.CannotConnect,
-            )
-        }
-    }
-
-    data object Horizontal: MazeCell {
-        override val char: Char
-            get() = '─'
-        override val printCost: Long
-            get() = 3
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            mapOf(
-                Direction2D.Right to ConnectionType.MustConnect,
-                Direction2D.Left to ConnectionType.MustConnect,
-                Direction2D.Up to ConnectionType.CannotConnect,
-                Direction2D.Down to ConnectionType.CannotConnect,
-            )
-        }
-    }
-
-    data object Vertical: MazeCell {
-        override val char: Char
-            get() = '│'
-        override val printCost: Long
-            get() = 2
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            mapOf(
-                Direction2D.Up to ConnectionType.MustConnect,
-                Direction2D.Down to ConnectionType.MustConnect,
-                Direction2D.Left to ConnectionType.CannotConnect,
-                Direction2D.Right to ConnectionType.CannotConnect,
-            )
-        }
-    }
-
-    data object Empty: MazeCell {
-        override val char: Char
-            get() = '.'
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            Direction2D.Orthogonal.entries.associateWith { ConnectionType.Unconstrained }
-        }
-    }
-
-    data object Wall: MazeCell {
-        override val char: Char
-            get() = '#'
-        override val connectionTypesToNeighbors: Map<Direction2D.Orthogonal, ConnectionType> by lazy {
-            Direction2D.Orthogonal.entries.associateWith { ConnectionType.CannotConnect }
+    data object Wall : MazeCell {
+        override val char = '#'
+        override val connectionTypesToNeighbors by lazy {
+            Direction2D.Orthogonal.associateWith { ConnectionType.CannotConnect }
         }
     }
 
@@ -354,37 +309,24 @@ private sealed interface MazeCell {
             )
         }
 
-
         val traces: Set<MazeCell> by lazy {
-            all - setOf(Empty, Wall)
+            all.filterIsInstance<Trace>().toSet()
         }
 
         val map: Map<Char, MazeCell> by lazy {
             all.associateBy { it.char }
         }
 
-        val possibleCellsConnectionInDirection = mapOf(
-            Direction2D.Up to setOf('│', '┌', '┐'),
-            Direction2D.Right to setOf('─', '┘', '┐'),
-            Direction2D.Down to setOf('│', '└', '┘'),
-            Direction2D.Left to setOf('─', '└', '┌'),
-        ).mapValues { (dir, chars) ->
-            chars.map { map[it]!! }.toSet()
+        val possibleCellsConnectionInDirection by lazy {
+            Direction2D.Orthogonal.associateWith { dir ->
+                traces.filter { dir.flip() in it.connectsTo }.toSet()
+            }
         }
     }
 
     sealed interface ConnectionType {
-        data object MustConnect: ConnectionType
-        data object CannotConnect: ConnectionType
-        data object Unconstrained: ConnectionType
-    }
-}
-
-private fun Grid2D<MazeCell>.asString(): String = buildString {
-    size.rowIndexes.forEach { row ->
-        size.colIndexes.forEach { col ->
-            append(this@asString[Position2D(row, col)]!!.char)
-        }
-        append("\n")
+        data object MustConnect : ConnectionType
+        data object CannotConnect : ConnectionType
+        data object Unconstrained : ConnectionType
     }
 }
